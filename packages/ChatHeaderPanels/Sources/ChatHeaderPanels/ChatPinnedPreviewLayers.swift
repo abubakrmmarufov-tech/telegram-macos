@@ -1,44 +1,42 @@
-import Cocoa
+import Foundation
 import ChatHistoryModel
 import TelegramMedia
 import NeuralActivityViews
 import InlineStickerLayer
 import InputView
+import LoomAppKit
 import LoomCore
 import LoomUI
+import PinnedPreviewReuse
 import Postbox
 import SwiftSignalKit
 import TelegramTheme
 import TelegramCore
 import PlatformServices; import FoundationUtils; import Colors
 
-final class ChatPinnedGlyphLayer: LoomHostedLayer {
-    let layer: CALayer = SimpleLayer()
-    let playsMedia = true
+final class ChatPinnedGlyphLayer: LoomHostedArtwork {
     private weak var item: ReplyLayerBinding?
-    private weak var view: PlatformHost?
     private let header: Bool
     private let glyphs = TelegramTextLayer()
-    private var stickers: [InlineStickerItemLayer.Key: InlineStickerItemLayer] = [:]
-    private var visible = false
+    private var stickers = PinnedPreviewParts<InlineStickerItemLayer.Key, InlineStickerItemLayer>()
     private var revision: Double?
     private var measuredWidth: CGFloat?
 
     init(item: ReplyLayerBinding, header: Bool) {
         self.item = item
         self.header = header
+        super.init()
         glyphs.anchorPoint = .zero
         glyphs.position = CGPoint(x: -2, y: -3)
         layer.addSublayer(glyphs)
     }
 
-    func hosted(in view: NSView?) {
-        self.view = view
-        for sticker in stickers.values { sticker.superview = view }
-        updatePlayback()
+    override func hostChanged() {
+        for sticker in stickers.current.values { sticker.superview = host }
+        playbackChanged()
     }
 
-    func update(_ element: Element, size: CGSize, scale: CGFloat, space: CGColorSpace, theme _: LoomTheme) {
+    override func arrange(_ element: Element, size: CGSize, scale: CGFloat, theme _: LoomTheme) {
         guard let node = item?.node else { return }
         let measured = header ? node.measuredHistoryHeader : node.measuredHistoryMessage
         if glyphs.contentsScale != scale {
@@ -57,60 +55,51 @@ final class ChatPinnedGlyphLayer: LoomHostedLayer {
             guard let item = embedded.value as? InlineStickerItem, case let .attribute(emoji) = item.source else { continue }
             let key = InlineStickerItemLayer.Key(id: emoji.fileId, index: index, color: color)
             let layer: InlineStickerItemLayer
-            if let current = stickers[key], current.frame.size == embedded.rect.size {
+            if let current = stickers.current[key], current.frame.size == embedded.rect.size {
                 layer = current
             } else {
                 layer = InlineStickerItemLayer(account: node.context.account, inlinePacksContext: node.context.inlinePacksContext,
                                                emoji: emoji, size: embedded.rect.size, textColor: color)
-                layer.superview = view
+                layer.superview = host
                 self.layer.addSublayer(layer)
             }
             layer.frame = embedded.rect
             updated[key] = layer
         }
-        for (key, previous) in stickers where updated[key] !== previous {
-            previous.isPlayable = false
-            previous.removeFromSuperlayer()
+        for retired in stickers.replace(with: updated) {
+            retired.isPlayable = false
+            retired.removeFromSuperlayer()
         }
-        stickers = updated
-        updatePlayback()
+        playbackChanged()
     }
 
-    func setPlayable(_ playable: Bool) {
-        visible = playable
-        updatePlayback()
-    }
-
-    private func updatePlayback() {
-        let playable = visible && view?.hostWindow?.isKeyWindow == true && item?.node.context.isLite(.emoji) == false
-        for sticker in stickers.values { sticker.isPlayable = playable }
+    override func playbackChanged() {
+        let playable = isPlayable && host?.hostWindow?.isKeyWindow == true && item?.node.context.isLite(.emoji) == false
+        for sticker in stickers.current.values { sticker.isPlayable = playable }
     }
 }
 
-final class ChatPinnedReplyThumbnailLayer: LoomHostedLayer {
-    private let image = LoomImageLoad()
+final class ChatPinnedReplyThumbnailLayer: LoomHostedArtwork {
+    private let image: LoomImageLoad
     private let fetch = MetaDisposable()
     private weak var item: ReplyLayerBinding?
-    private weak var message: Message?
-    private var scale: CGFloat = 0
-
-    var layer: CALayer { image.layer }
+    private var source = PinnedPreviewSource<Message>()
 
     init(item: ReplyLayerBinding) {
+        let image = LoomImageLoad()
+        self.image = image
         self.item = item
+        super.init(image.layer, playsMedia: false)
     }
 
     deinit { fetch.dispose() }
 
-    func hosted(in view: NSView?) {
-        image.didDisplay = { [weak host = view] image in if let host { LoomScopedImageCache.noteDisplayed(image, in: host) } }
+    override func hostChanged() {
+        image.didDisplay = { [weak host = host] image in if let host { LoomScopedImageCache.noteDisplayed(image, in: host) } }
     }
 
-    func update(_ element: Element, size: CGSize, scale: CGFloat, space: CGColorSpace, theme _: LoomTheme) {
-        guard let node = item?.node, let message = node.replyMessage,
-              self.message !== message || self.scale != scale else { return }
-        self.message = message
-        self.scale = scale
+    override func arrange(_ element: Element, size: CGSize, scale: CGFloat, theme _: LoomTheme) {
+        guard let node = item?.node, let message = node.replyMessage, source.replace(with: message, scale: Double(scale)) else { return }
         guard let thumbnail = node.thumbnail(scale: scale) else {
             image.clear()
             fetch.set(nil)
@@ -118,25 +107,25 @@ final class ChatPinnedReplyThumbnailLayer: LoomHostedLayer {
         }
         image.display(thumbnail.signal, arguments: thumbnail.arguments, cached: thumbnail.cached(scale: System.backingScale), clear: false, animate: true, cacheImage: { thumbnail.cache($0, scale: System.backingScale) })
         fetch.set(thumbnail.fetch?())
-        image.layer.cornerRadius = (node.updatedMedia as? TelegramMediaFile)?.isInstantVideo == true ? 15 : 0
+        layer.cornerRadius = (node.updatedMedia as? TelegramMediaFile)?.isInstantVideo == true ? 15 : 0
     }
 }
 
-final class ActivitySurfaceHost: LoomHostedLayer {
-    private let surface = ChatNeuralActivitySurface()
+final class ActivitySurfaceHost: LoomHostedArtwork {
+    private let surface: ChatNeuralActivitySurface
     private weak var root: LoomView?
-    let playbackVisibleAncestorID: String?
-    let playsMedia = true
-    var layer: CALayer { surface.layer }
 
     init(_ root: LoomView?, ancestor: String) {
+        let surface = ChatNeuralActivitySurface()
+        self.surface = surface
         self.root = root
-        playbackVisibleAncestorID = ancestor
+        super.init(surface.layer, visibleAncestor: ancestor)
     }
 
-    func setPlayable(_ playable: Bool) { surface.setPlaying(playable, in: root?.window) }
-    func update(_ element: Element, size: CGSize, scale: CGFloat, space: CGColorSpace, theme: LoomTheme) {
-        surface.update(size: size, scale: scale, tint: theme.color(element.style.foreground, default: "text"), space: space)
+    override func playbackChanged() { surface.setPlaying(isPlayable, in: root?.hostWindow) }
+
+    override func arrange(_ element: Element, size: CGSize, scale: CGFloat, theme: LoomTheme) {
+        surface.update(size: size, scale: scale, tint: theme.color(element.style.foreground, default: "text"), space: colorSpace)
     }
 }
 
