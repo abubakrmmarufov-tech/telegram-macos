@@ -1,0 +1,118 @@
+name: Portable header panel checks
+on:
+  push:
+    branches: [codex/verify-portable-header]
+permissions:
+  contents: read
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_PROFILE_RELEASE_STRIP: "false"
+  # Give up on a connection that sends nothing for a minute, then retry.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  DD: /Users/runner/loom-dd
+  SPM: /Users/runner/loom-spm
+  NATIVE: /Users/runner/loom-native
+
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Prepare required public dependencies
+        id: deps
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          git update-ref refs/remotes/origin/loom b42e537eccb999eefaeaec824cb91a6933802463
+          for retry in 1 2 3; do
+            git submodule update --init --depth 1 -- packages/Loom tools/agent-harness && break
+            if [ "$retry" = 3 ]; then exit 1; fi
+            sleep 10
+          done
+      - name: Linux ChatHeaderPanels tests
+        if: success() || failure()
+        run: |
+          set -eo pipefail
+          swift --version
+          swift test --package-path packages/ChatHeaderPanels 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -E 'Executed [1-9][0-9]* tests?|passed after [0-9]+' "$RUNNER_TEMP/tests.log"
+      - name: Check portability and presentation boundaries
+        if: (success() || failure()) && steps.deps.outcome == 'success'
+        run: |
+          failed=0
+          for check in lint-portable lint-native-ui lint-deps lint-swift-size lint-platform; do
+            options=()
+            if [[ "$check" == lint-native-ui ]]; then options=(--base origin/loom); fi
+            echo "::group::$check"
+            python3 -B tools/"$check" --ci "${options[@]}" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+  native:
+    if: github.event_name == 'push'
+    runs-on: xcode-27
+    timeout-minutes: 350
+    outputs:
+      key: ${{ steps.key.outputs.key }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - &key
+        id: key
+        name: Fingerprint native inputs
+        run: |
+          echo "key=native-$(xcodebuild -version | shasum | cut -c1-8)-$(git ls-tree HEAD submodules/ third-party/ core-xprojects/ scripts/configure_frameworks.sh scripts/framework-inputs.sh scripts/sync-headers.sh scripts/prepare-telegram-api.py scripts/prepare-flat-serialization.py scripts/prepare-lean-sync-core.py scripts/flatc | shasum -a 256 | cut -c1-20)" >> "$GITHUB_OUTPUT"
+      - id: hit
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NATIVE }}
+          key: ${{ steps.key.outputs.key }}
+          lookup-only: true
+      - if: steps.hit.outputs.cache-hit != 'true'
+        name: Build native libraries
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          for try in 1 2 3 4; do
+            git submodule update --init --recursive --depth 1 --jobs 6 && break
+            [ $try = 4 ] && exit 1
+            sleep $((try * 10))
+          done
+          brew install --quiet meson nasm yasm autoconf automake libtool pkg-config
+          bash scripts/xcode27.sh apply
+          export BUILD_TIMING_LOG="$RUNNER_TEMP/timing.tsv"
+          bash scripts/configure_frameworks.sh > "$RUNNER_TEMP/native.log" 2>&1 || { tail -150 "$RUNNER_TEMP/native.log"; exit 1; }
+          cat "$BUILD_TIMING_LOG"
+      - if: steps.hit.outputs.cache-hit != 'true'
+        name: Pack generated files
+        run: |
+          mkdir -p "$NATIVE"
+          python3 -I - "$NATIVE/native.tar" <<'PY'
+          import os, re, subprocess, sys, tarfile
+          skip = re.compile(r"\.(?:o|d|obj|rlib|rmeta|dia|log|swiftdeps)$|/target/(?:[^/]+/)*(?:deps|build|incremental|\.fingerprint)/|\.git(?:/|$)")
+          def untracked(folder):
+              raw = subprocess.run(["git", "-C", folder, "ls-files", "-o", "-z"], check=True, capture_output=True).stdout
+              return [os.path.normpath(os.path.join(folder, p)) for p in raw.decode().split("\0") if p]
+          folders = ["."] + subprocess.run(["git", "submodule", "foreach", "--quiet", "--recursive", "echo $displaypath"], check=True, capture_output=True, text=True).stdout.split("\n")
+          paths = sorted({p for f in folders if f for p in untracked(f)})
+          paths = [p for p in paths if not skip.search("/" + p) and (not p.startswith(".build/") or "-generation/" in p)]
+          with tarfile.open(sys.argv[1], "w") as tar:
+              for path in paths:
+                  if os.path.lexists(path) and not (os.path.isdir(path) and not os.path.islink(path)):
+                      tar.add(path, recursive=False)
+          print(len(paths), "files", os.path.getsize(sys.argv[1]) >> 20, "MB")
+          PY
+      - if: steps.hit.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.NATIVE }}
+          key: ${{ steps.key.outputs.key }}
+
