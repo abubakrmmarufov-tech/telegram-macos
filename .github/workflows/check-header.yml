@@ -1,0 +1,198 @@
+name: Portable header panel checks
+on:
+  push:
+    branches: [codex/verify-portable-header]
+permissions:
+  contents: read
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_PROFILE_RELEASE_STRIP: "false"
+  # Give up on a connection that sends nothing for a minute, then retry.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  DD: /Users/runner/loom-dd
+  SPM: /Users/runner/loom-spm
+  NATIVE: /Users/runner/loom-native
+
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify the exact candidate and parent
+        run: |
+          test "$(git rev-parse HEAD^1)" = 7de31f767f2eccf392eaa837f7764a26f8ff32a6
+          test "$(git rev-parse HEAD^1^)" = bf4378bb9f9a5b2c64a9a2089697f5def978d183
+          git checkout --detach HEAD^1
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          git update-ref refs/remotes/origin/loom HEAD^
+      - name: Prepare required public dependencies
+        id: deps
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          for retry in 1 2 3; do
+            git submodule update --init --depth 1 -- packages/Loom tools/agent-harness && break
+            if [ "$retry" = 3 ]; then exit 1; fi
+            sleep 10
+          done
+      - name: Linux ChatHeaderPanels tests
+        if: success() || failure()
+        run: |
+          set -eo pipefail
+          swift --version
+          swift test --package-path packages/ChatHeaderPanels 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -F 'PinnedPreviewReuseTests' "$RUNNER_TEMP/tests.log"
+          grep -E 'Executed [1-9][0-9]* tests?|passed after [0-9]+' "$RUNNER_TEMP/tests.log"
+      - name: Enforce import and drawing ceilings
+        if: (success() || failure()) && steps.deps.outcome == 'success'
+        run: |
+          python3 -B tools/lint-portable --ci
+          python3 -B tools/lint-native-ui --ci --base origin/loom
+          python3 -B tools/lint-platform --ci
+      - name: Compare every lint with the exact base using the Loom PR policy
+        if: (success() || failure()) && steps.deps.outcome == 'success'
+        run: |
+          python3 -I - <<'PY'
+          import re, subprocess, sys
+          names = ["lint-portable", "lint-swift-size", "lint-deps", "lint-libraries", "lint-platform", "lint-skin-coverage", "lint-skin-branches", "lint-native-ui", "lint-screen-registrations"]
+          GREW = re.compile(r"^(.*?) (?:grew from \d+ to|is new \()\s*(\d+) lines")
+          def start(folder, name):
+              extra = ["--base", "origin/loom"] if name == "lint-native-ui" else []
+              return subprocess.Popen(["python3", "-B", "tools/" + name, "--ci", *extra], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          def finish(jobs):
+              return {name: (job.communicate()[0], job.returncode) for name, job in jobs.items()}
+          def problems(text):
+              sizes, lines = {}, set()
+              for line in text.splitlines():
+                  match = GREW.match(line)
+                  if match:
+                      sizes[match[1]] = int(match[2])
+                  elif not re.match(r"Swift lines:|lint-deps: \d", line):  # totals, not problems
+                      line = re.sub(r"\bin \d+(?:\.\d+)? s\b", "", line)  # run time
+                      lines.add(re.sub(r":\d+(?::\d+)?:", ":", line))
+              return sizes, lines
+          results = finish({n: start(".", n) for n in names})
+          failed = [n for n in names if results[n][1]]
+          # A problem that loom already has is not this pull request's.
+          # Swift growth is reported but never fails (owner, 2026-12-21).
+          if failed:
+              base = "../loom-base"
+              subprocess.run(["git", "worktree", "add", "-q", "--detach", base, "origin/loom"], check=True)
+              for path in ("packages/Loom", "tools/agent-harness"):
+                  subprocess.run(["rm", "-rf", f"{base}/{path}"], check=True)
+                  subprocess.run(["cp", "-R", path, f"{base}/{path}"], check=True)
+              before = finish({n: start(base, n) for n in failed})
+          bad = False
+          for name in names:
+              text, code = results[name]
+              if not code:
+                  print("ok", name)
+                  continue
+              fresh = [text[-6000:]]
+              if before[name][1]:
+                  (sizes, lines), (old_sizes, old_lines) = problems(text), problems(before[name][0])
+                  fresh = [f"{unit}: {size} lines, {old_sizes.get(unit, 'within its limit')} on loom" for unit, size in sizes.items() if size > old_sizes.get(unit, 0)]
+                  fresh += sorted(lines - old_lines)
+              if name == "lint-swift-size" and code == 1 and problems(text)[0] and "Traceback" not in text:
+                  print("ok", name, "(growth is accepted)", *(f"{unit}: {size} lines" for unit, size in problems(text)[0].items()), sep="\n  ")
+                  continue
+              if fresh:
+                  bad = True
+                  print(f"FAILED {name}", *fresh, sep="\n  ")
+              else:
+                  print("ok", name, "(loom has open problems here, none added)")
+          sys.exit(bad)
+          PY
+
+  mac:
+    needs: portable
+    if: '!cancelled()'
+    name: Parse the macOS sources and test hosted playback with Loom PR 1215
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify the source revision and parse all changed Swift files
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD^1)" = 7de31f767f2eccf392eaa837f7764a26f8ff32a6
+          git checkout --detach HEAD^1
+          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          sw_vers
+          swift --version
+          git diff --name-only HEAD^ HEAD -- '*.swift' | while read -r path; do
+            echo "$path"
+            xcrun swiftc -frontend -parse "$path"
+          done
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          test "$(git rev-parse HEAD:packages/Loom)" = "$(git -C packages/Loom rev-parse HEAD)"
+      - name: Check access to the exact Telegram iOS submodule
+        id: ios
+        run: |
+          export GIT_TERMINAL_PROMPT=0
+          if git submodule update --init --depth 1 -- submodules/telegram-ios; then
+            test "$(git rev-parse HEAD:submodules/telegram-ios)" = "$(git -C submodules/telegram-ios rev-parse HEAD)"
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::Pinned Telegram iOS source unavailable. Full package build, native screen tests and tgcheck are blocked."
+            echo "The full app package is blocked by the Telegram iOS pin. Playback isolation below applies the Xcode 26.2 compiler fix from TelegramMessenger/Loom PR 1215 to the pinned revision." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Apply only Telegram's merged Xcode 26.2 compiler fix in this runner checkout
+        working-directory: packages/Loom
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD)" = 628e35038ac89f21634fdb84883bb9fb4321e9b9
+          fix=12dd7f9c7878328a309f3bc9d20d77b27855243d
+          git fetch --quiet --no-tags --depth=2 https://github.com/TelegramMessenger/Loom.git "$fix"
+          test "$(git rev-parse FETCH_HEAD)" = "$fix"
+          git diff "$fix^" "$fix" -- Sources/LoomUI/{GlassWave,GPUICapture,Renderer}.swift | git apply --verbose
+          git diff --stat
+          test "$(git diff --name-only | wc -l | tr -d ' ')" = 3
+      - name: Compile real media slot and reuse logic in an isolated Swift package
+        run: |
+          set -eo pipefail
+          python3 -B - <<'PY'
+          from pathlib import Path
+          from shutil import copytree
+          pkg = Path("packages/ChatHeaderPanels")
+          temp = Path("packages/HeaderVerification")
+          src = temp / "Sources" / "ChatHeaderPanels"
+          test = temp / "Tests" / "ChatHeaderPanelsTests"
+          src.mkdir(parents=True)
+          test.mkdir(parents=True)
+          for sub in ["Sources/PinnedPreviewReuse", "Tests/PinnedPreviewReuseTests"]:
+              copytree(pkg/sub, temp/sub)
+          panels = (pkg / "Sources/ChatHeaderPanels/ChatHeaderLoomPanels.swift").read_text()
+          slot = panels[panels.index("final class HeaderMediaSlot:"):panels.index("class ChatHeaderLoomPanelView {")]
+          (src / "HeaderMediaSlot.swift").write_text("import Foundation\nimport LoomCore\nimport LoomUI\n"+slot)
+          tests = (pkg / "Tests/ChatHeaderPanelsTests/ChatHeaderHostedMediaTests.swift").read_text()
+          one = tests[:tests.index("    func testActivityPlaybackFollowsItsPanel")].replace("import LoomAppKit", "import LoomUI")
+          assert "func testReplacedMedia" in one
+          (test / "SlotTests.swift").write_text(one+"}\n")
+          (temp / "Package.swift").write_text("""// swift-tools-version:5.9
+          import PackageDescription
+          let package = Package(name: "HeaderVerification", platforms: [.macOS(.v13)],
+            dependencies: [.package(path: "../Loom")], targets: [
+              .target(name: "ChatHeaderPanels", dependencies: [.product(name: "LoomUI", package: "Loom"), .product(name: "LoomCore", package: "Loom")]),
+              .target(name: "PinnedPreviewReuse"),
+              .testTarget(name: "ChatHeaderPanelsTests", dependencies: ["ChatHeaderPanels", .product(name: "LoomUI", package: "Loom")]),
+              .testTarget(name: "PinnedPreviewReuseTests", dependencies: ["PinnedPreviewReuse"])])
+          """)
+          PY
+          swift test --package-path packages/HeaderVerification -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types 2>&1 | tee "$RUNNER_TEMP/mac.log"
+          grep 'testReplacedMediaStopsAndTheNextInheritsPlayback.*passed' "$RUNNER_TEMP/mac.log"
+          grep 'PinnedPreviewReuseTests.*passed' "$RUNNER_TEMP/mac.log"
+
