@@ -1,0 +1,380 @@
+name: Portable header panel checks
+on:
+  push:
+    branches: [codex/verify-portable-header]
+permissions:
+  contents: read
+env:
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  CARGO_PROFILE_RELEASE_STRIP: "false"
+  # Give up on a connection that sends nothing for a minute, then retry.
+  GIT_HTTP_LOW_SPEED_LIMIT: "1"
+  GIT_HTTP_LOW_SPEED_TIME: "60"
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  DD: /Users/runner/loom-dd
+  SPM: /Users/runner/loom-spm
+  NATIVE: /Users/runner/loom-native
+
+jobs:
+  portable:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify the exact candidate and parent
+        run: |
+          test "$(git rev-parse HEAD^1)" = 870d7156447734f61f14b70fb89c2c8542af2bc9
+          test "$(git rev-parse HEAD^1^)" = 653a97b982a322b7b1edbf3dbb8d51103271813a
+          git checkout --detach HEAD^1
+          git diff --check HEAD^ HEAD
+          git diff --stat HEAD^ HEAD
+          git update-ref refs/remotes/origin/loom HEAD^
+      - name: Prepare required public dependencies
+        id: deps
+        run: |
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          for retry in 1 2 3; do
+            git submodule update --init --depth 1 -- packages/Loom tools/agent-harness && break
+            if [ "$retry" = 3 ]; then exit 1; fi
+            sleep 10
+          done
+      - name: Linux ChatHeaderPanels tests
+        if: success() || failure()
+        run: |
+          set -eo pipefail
+          swift --version
+          swift test --package-path packages/ChatHeaderPanels 2>&1 | tee "$RUNNER_TEMP/tests.log"
+          grep -F 'PinnedPreviewReuseTests' "$RUNNER_TEMP/tests.log"
+          grep -E 'Executed [1-9][0-9]* tests?|passed after [0-9]+' "$RUNNER_TEMP/tests.log"
+      - name: Enforce import and drawing ceilings
+        if: (success() || failure()) && steps.deps.outcome == 'success'
+        run: |
+          python3 -B tools/lint-portable --ci
+          python3 -B tools/lint-native-ui --ci --base origin/loom
+          python3 -B tools/lint-platform --ci
+      - name: Compare every lint with the exact base using the Loom PR policy
+        if: (success() || failure()) && steps.deps.outcome == 'success'
+        run: |
+          python3 -I - <<'PY'
+          import re, subprocess, sys
+          names = ["lint-portable", "lint-swift-size", "lint-deps", "lint-libraries", "lint-platform", "lint-skin-coverage", "lint-skin-branches", "lint-native-ui", "lint-screen-registrations"]
+          GREW = re.compile(r"^(.*?) (?:grew from \d+ to|is new \()\s*(\d+) lines")
+          def start(folder, name):
+              extra = ["--base", "origin/loom"] if name == "lint-native-ui" else []
+              return subprocess.Popen(["python3", "-B", "tools/" + name, "--ci", *extra], cwd=folder, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+          def finish(jobs):
+              return {name: (job.communicate()[0], job.returncode) for name, job in jobs.items()}
+          def problems(text):
+              sizes, lines = {}, set()
+              for line in text.splitlines():
+                  match = GREW.match(line)
+                  if match:
+                      sizes[match[1]] = int(match[2])
+                  elif not re.match(r"Swift lines:|lint-deps: \d", line):  # totals, not problems
+                      line = re.sub(r"\bin \d+(?:\.\d+)? s\b", "", line)  # run time
+                      lines.add(re.sub(r":\d+(?::\d+)?:", ":", line))
+              return sizes, lines
+          results = finish({n: start(".", n) for n in names})
+          failed = [n for n in names if results[n][1]]
+          # A problem that loom already has is not this pull request's.
+          # Swift growth is reported but never fails (owner, 2026-12-21).
+          if failed:
+              base = "../loom-base"
+              subprocess.run(["git", "worktree", "add", "-q", "--detach", base, "origin/loom"], check=True)
+              for path in ("packages/Loom", "tools/agent-harness"):
+                  subprocess.run(["rm", "-rf", f"{base}/{path}"], check=True)
+                  subprocess.run(["cp", "-R", path, f"{base}/{path}"], check=True)
+              before = finish({n: start(base, n) for n in failed})
+          bad = False
+          for name in names:
+              text, code = results[name]
+              if not code:
+                  print("ok", name)
+                  continue
+              fresh = [text[-6000:]]
+              if before[name][1]:
+                  (sizes, lines), (old_sizes, old_lines) = problems(text), problems(before[name][0])
+                  fresh = [f"{unit}: {size} lines, {old_sizes.get(unit, 'within its limit')} on loom" for unit, size in sizes.items() if size > old_sizes.get(unit, 0)]
+                  fresh += sorted(lines - old_lines)
+              if name == "lint-swift-size" and code == 1 and problems(text)[0] and "Traceback" not in text:
+                  print("ok", name, "(growth is accepted)", *(f"{unit}: {size} lines" for unit, size in problems(text)[0].items()), sep="\n  ")
+                  continue
+              if fresh:
+                  bad = True
+                  print(f"FAILED {name}", *fresh, sep="\n  ")
+              else:
+                  print("ok", name, "(loom has open problems here, none added)")
+          sys.exit(bad)
+          PY
+
+  mac:
+    needs: portable
+    if: '!cancelled()'
+    name: Exercise ChatSearchView with real LoomSearchField, policies and native selectors
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 4
+          persist-credentials: false
+      - name: Verify the source revision and parse all changed Swift files
+        run: |
+          set -eo pipefail
+          test "$(git rev-parse HEAD^1)" = 870d7156447734f61f14b70fb89c2c8542af2bc9
+          git checkout --detach HEAD^1
+          sudo xcode-select --switch /Applications/Xcode_26.2.app
+          sw_vers
+          swift --version
+          git diff --name-only HEAD^ HEAD -- '*.swift' | while read -r path; do
+            echo "$path"
+            xcrun swiftc -frontend -parse "$path"
+          done
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git config --global url."https://gitlab.com/".insteadOf "git@gitlab.com:"
+          git submodule update --init --depth 1 -- packages/Loom
+          test "$(git rev-parse HEAD:packages/Loom)" = "$(git -C packages/Loom rev-parse HEAD)"
+      - name: Disambiguate CGFloat math in the app's Loom pin for Xcode 26.2
+        working-directory: packages/Loom
+        run: |
+          test "$(git rev-parse HEAD)" = 38a246add08f1fa8792afd3b32c47bccfdc90476
+          python3 -B - <<'PY'
+          from pathlib import Path
+          path = Path("Sources/LoomCore/VoiceBlob.swift")
+          source = path.read_text()
+          original = "let k = pow(Self.decay, CGFloat(max(0, now - since)) * 60)"
+          assert source.count(original) == 1
+          path.write_text(source.replace(original, "let frames: CGFloat = CGFloat(max(0, now - since)) * 60\n        let k: CGFloat = pow(Self.decay, frames)"))
+          PY
+          git diff -- Sources/LoomCore/VoiceBlob.swift
+      - name: Isolate search with test doubles for the unavailable Telegram services
+        run: |
+          set -eo pipefail
+          export LOOM_POLICIES="$PWD/packages/ChatUI/Sources/ChatUI/Loom"
+          echo "LOOM_POLICIES=$LOOM_POLICIES" >> "$GITHUB_ENV"
+          root=packages/SearchVerification
+          mkdir -p "$root/Sources/ChatHeaderPanels" "$root/Tests/ChatHeaderPanelsTests"
+          cat >"$root/Package.swift" <<'MANIFEST'
+          // swift-tools-version:5.9
+          import PackageDescription
+          let core: [Target.Dependency] = [.product(name: "LoomCore", package: "Loom"), .product(name: "LoomUI", package: "Loom"), .product(name: "LoomCompiler", package: "Loom")]
+          let package = Package(name: "SearchVerification", platforms: [.macOS(.v13)],
+              dependencies: [.package(path: "../Loom")], targets: [
+                  .target(name: "PlatformServices"),
+                  .target(name: "PlatformMac", dependencies: ["PlatformServices"]),
+                  .target(name: "ChatHeaderPanels", dependencies: core + ["PlatformMac", "PlatformServices"]),
+                  .testTarget(name: "ChatHeaderPanelsTests", dependencies: core + ["ChatHeaderPanels", "PlatformMac", "PlatformServices"])])
+          MANIFEST
+          mkdir -p "$root/Sources/PlatformMac" "$root/Sources/PlatformServices"
+          cp packages/PlatformServices/Sources/PlatformServices/{PlatformColor,CoreGraphicsValues}.swift "$root/Sources/PlatformServices/"
+          sed '/^public extension PlatformAppearance/,$d' packages/PlatformMac/Sources/PlatformMac/MacColor.swift > "$root/Sources/PlatformMac/MacColor.swift"
+          cat >"$root/Sources/ChatHeaderPanels/Support.swift" <<'SUPPORT'
+          import AppKit
+          import LoomCore
+          import LoomCompiler
+          import LoomUI
+
+          struct EmojiTag: Equatable {}
+          struct ValuePromise<T> {
+              init(_ initial: T, ignoreRepeated: Bool) {}
+              func set(_ next: T) {}
+          }
+          enum SearchFieldState { case None, Focus }
+          struct SearchState {
+              let state: SearchFieldState
+              let request: String?
+              let responder: Bool
+          }
+          struct SearchInteractions {
+              var stateModified: (SearchState, Bool) -> Void
+              var textModified: (SearchState) -> Void
+              var responderModified: (SearchState) -> Void
+          }
+          struct SearchTheme {}
+          enum presentation { static let search = SearchTheme() }
+          enum L { enum chat { static let searchFrom = "From" } }
+          enum System { static let backingScale: CGFloat = 2 }
+          func localizedString(_ key: String) -> String { key }
+          extension LoomSearchField.Style {
+              init(_ theme: SearchTheme) {
+                  _ = NSApplication.shared
+                  let bitmap = CGContext(data: nil, width: 4, height: 4, bitsPerComponent: 8, bytesPerRow: 16,
+                                         space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+                  let icon = bitmap.makeImage()!
+                  self.init(background: NSColor.white.cgColor, searchImage: icon, clearImage: icon, placeholder: "Search",
+                            textColor: NSColor.black.cgColor, placeholderColor: NSColor.gray.cgColor)
+              }
+          }
+          enum ChatCoreBundle { static let bundle = Bundle.main }
+          struct LoomScreenSource {
+              let id: String
+              static func bundled(id: String, bundle: Bundle) -> Self { Self(id: id) }
+              func bundledDocument() throws -> Document {
+                  let source = URL(fileURLWithPath: ProcessInfo.processInfo.environment["LOOM_POLICIES"]!).appendingPathComponent(id + ".loom")
+                  return try LoomCompiler.compile(String(contentsOf: source, encoding: .utf8), libraries: .standard, trust: .app)
+              }
+          }
+          enum Priority { case modal }
+          enum Key { case LeftArrow, RightArrow }
+          enum KeyResult { case invokeNext, invoked, rejected }
+          final class Window: NSWindow {
+              var ownerIDs = [ObjectIdentifier]()
+              var observerID: ObjectIdentifier?
+              func set(escape: @escaping (Int) -> KeyResult, with owner: NSObject, priority: Priority) {
+                  ownerIDs.append(ObjectIdentifier(owner))
+              }
+              func set(handler: @escaping (Int) -> KeyResult, with owner: NSObject, for key: Key, priority: Priority) {
+                  ownerIDs.append(ObjectIdentifier(owner))
+              }
+              func set(responder: @escaping () -> NSResponder?, with owner: NSObject?, priority: Priority) {
+                  observerID = owner.map { ObjectIdentifier($0) }
+              }
+              func removeAllHandlers(for owner: NSObject) { ownerIDs.removeAll { $0 == ObjectIdentifier(owner) } }
+              func removeObserver(for owner: NSObject) { if observerID == ObjectIdentifier(owner) { observerID = nil } }
+          }
+          SUPPORT
+          cat >"$root/Tests/ChatHeaderPanelsTests/SearchFlowTests.swift" <<'TESTS'
+          import AppKit
+          import LoomCore
+          import LoomUI
+          import XCTest
+          @testable import ChatHeaderPanels
+
+          final class SearchFlowTests: XCTestCase {
+              let frame = CGRect(x: 0, y: 0, width: 200, height: 30)
+              override func setUp() {
+                  super.setUp()
+                  _ = NSApplication.shared
+              }
+
+              func testPoliciesCompileAndEmptyBackspaceIsConsumed() throws {
+                  for id in ["chat.header.search-editor-policy", "chat.header.search-policy"] {
+                      _ = try LoomScreenSource.bundled(id: id, bundle: .main).bundledDocument()
+                  }
+                  let view = ChatSearchView(frame: frame)
+                  let editor = view.field.textInput
+                  XCTAssertTrue(view.field.textView(editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+                  view.setString("abcאבג")
+                  XCTAssertFalse(view.field.textView(editor, doCommandBy: #selector(NSResponder.deleteBackward(_:))))
+                  XCTAssertEqual(view.query, "abcאבג")
+              }
+
+              func testNativeCommandsAndSearchText() {
+                  let view = ChatSearchView(frame: frame)
+                  let editor = view.field.textInput
+                  view.setString("שלום 😀")
+                  XCTAssertFalse(view.field.textView(editor, doCommandBy: #selector(NSResponder.insertNewline(_:))))
+                  XCTAssertFalse(view.field.textView(editor, doCommandBy: #selector(NSResponder.moveLeft(_:))))
+                  XCTAssertEqual(view.query, "שלום 😀")
+                  XCTAssertTrue(view.field.textView(editor, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+                  XCTAssertEqual(view.query, "")
+              }
+
+              func testHandlerOwnerIsReleasedOnDepartureAndDeinit() throws {
+                  let window = Window(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+                  window.isReleasedWhenClosed = false
+                  defer { window.close() }
+                  weak var released: ChatSearchView?
+                  try autoreleasepool {
+                      let view = ChatSearchView(frame: frame)
+                      released = view
+                      window.contentView = view.presentationView
+                      XCTAssertTrue(view.field.window === window)
+                      view.field.onResponder?(true)
+                      view.field.onResponder?(true)
+                      XCTAssertEqual(window.ownerIDs.count, 3)
+                      let owner = try XCTUnwrap(window.observerID)
+                      XCTAssertEqual(Set(window.ownerIDs), [owner])
+                      view.field.onWindowDeparture?()
+                      XCTAssertNil(window.observerID)
+                      XCTAssertTrue(window.ownerIDs.isEmpty)
+                      view.field.onResponder?(true)
+                      XCTAssertEqual(window.ownerIDs.count, 3)
+                  }
+                  XCTAssertNil(released)
+                  XCTAssertNil(window.observerID)
+                  XCTAssertTrue(window.ownerIDs.isEmpty)
+              }
+
+              final class FocusProbe: NSWindow {
+                  weak var tracked: NSResponder?
+                  var calls = 0
+                  override func makeFirstResponder(_ responder: NSResponder?) -> Bool {
+                      if let tracked, responder === tracked {
+                          calls += 1
+                          return false
+                      }
+                      return super.makeFirstResponder(responder)
+                  }
+              }
+              func testAnEmptyQueryRestoresFocusInAnOrdinaryHost() {
+                  let window = FocusProbe(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+                  window.isReleasedWhenClosed = false
+                  defer { window.close() }
+                  let view = ChatSearchView(frame: frame)
+                  window.contentView = view.presentationView
+                  XCTAssertTrue(view.field.window === window)
+                  window.tracked = view.field.textInput
+                  view.change(state: .Focus, false)
+                  XCTAssertEqual(view.field.state, .focus)
+                  XCTAssertFalse(window.firstResponder === view.field.textInput)
+                  window.calls = 0
+                  view.field.onText?("")
+                  print("Empty query focus requests", window.calls)
+                  XCTAssertEqual(window.calls, Int(ProcessInfo.processInfo.environment["EXPECTED_FOCUS"]!)!)
+              }
+              func testOrdinaryWindowKeepsTheSearchHost() {
+                  let window = NSWindow(contentRect: frame, styleMask: .borderless, backing: .buffered, defer: false)
+                  window.isReleasedWhenClosed = false
+                  defer { window.close() }
+                  let view = ChatSearchView(frame: frame)
+                  window.contentView = view.presentationView
+                  XCTAssertTrue(view.field.window === window)
+                  view.field.onResponder?(true)
+                  view.setString("one")
+                  XCTAssertTrue(view.field.textView(view.field.textInput, doCommandBy: #selector(NSResponder.cancelOperation(_:))))
+                  XCTAssertEqual(view.query, "")
+                  view.field.onWindowDeparture?()
+              }
+          }
+          TESTS
+          src=packages/ChatHeaderPanels/Sources/ChatHeaderPanels/ChatSearchView.swift
+          for rev in HEAD^ HEAD; do
+            git show "$rev:$src" | sed -n '/^enum TokenSearchState/,$p' > "$root/$rev.source"
+          done
+          diff -u "$root/HEAD^.source" "$root/HEAD.source" || test "$?" = 1
+          (printf 'import Cocoa\nimport LoomCore\nimport LoomUI\n'; cat "$root/HEAD^.source") > "$root/Sources/ChatHeaderPanels/ChatSearchView.swift"
+          sed 's/^import LoomAppKit$/import LoomUI/' packages/ChatHeaderPanels/Tests/ChatHeaderPanelsTests/ChatSearchViewTests.swift > "$root/Tests/ChatHeaderPanelsTests/ChatSearchViewTests.swift"
+      - name: Run the native selectors through the original ChatSearchView
+        run: |
+          set -eo pipefail
+          EXPECTED_FOCUS=0 swift test --package-path packages/SearchVerification --filter SearchFlowTests -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types 2>&1 | tee "$RUNNER_TEMP/before.log"
+          grep 'Executed 5 tests, with 0 failures' "$RUNNER_TEMP/before.log"
+      - name: Verify identical native behavior and the new test suite on the candidate
+        if: success() || failure()
+        run: |
+          set -eo pipefail
+          root=packages/SearchVerification
+          (printf 'import Foundation\nimport LoomCore\nimport LoomUI\n'; cat "$root/HEAD.source") > "$root/Sources/ChatHeaderPanels/ChatSearchView.swift"
+          python3 -B - <<'PY'
+          from pathlib import Path
+          parts=Path("packages/ChatHeaderPanels")
+          dest=Path("packages/SearchVerification")
+          src=dest / "Sources/ChatHeaderPanels"
+          panels=(parts/"Sources/ChatHeaderPanels/ChatHeaderLoomPanels.swift").read_text()
+          slot=panels[panels.index("final class HeaderMediaSlot:"):panels.index("class ChatHeaderLoomPanelView {")]
+          (src/"HeaderMediaSlot.swift").write_text("import Foundation\nimport LoomCore\nimport LoomUI\n"+slot)
+          tests=dest/"Tests/ChatHeaderPanelsTests"
+          media=(parts/"Tests/ChatHeaderPanelsTests/ChatHeaderHostedMediaTests.swift").read_text()
+          (tests/"SlotTests.swift").write_text(media.replace("import LoomAppKit","import LoomUI"))
+          attrs=Path("packages/PlatformMac/Tests/PlatformMacTests/MacPlatformTests.swift").read_text()
+          (tests/"PlatformTests.swift").write_text("import AppKit\nimport PlatformMac\nimport PlatformServices\nimport XCTest\n"+attrs[attrs.index("final class MacTextAttributesTests:"):])
+          PY
+          EXPECTED_FOCUS=1 swift test --package-path packages/SearchVerification -Xswiftc -Xfrontend -Xswiftc -disable-round-trip-debug-types 2>&1 | tee "$RUNNER_TEMP/after.log"
+          grep 'Executed 11 tests, with 0 failures' "$RUNNER_TEMP/after.log"
+          echo 'Four native selector and lifecycle controls, and a focus probe expecting zero focus requests before and one after. Three search tests, two native attribute tests and one playback test on the candidate. The real field and policy documents run with doubles for app data, styling and the handler registry. This is an isolated test, not a full application build.' >> "$GITHUB_STEP_SUMMARY"
